@@ -1,0 +1,16 @@
+{
+  "accounts": [
+    {
+      "id": "demo-us-1",
+      "country_code": "US",
+      "label": "US-示例号",
+      "email": "your-us-account@gmail.com",
+      "gsf_id": "",
+      "auth_token": "",
+      "aas_token": "aas_et/REPLACE_WITH_YOUR_MASTER_TOKEN",
+      "accept_language": "en-US",
+      "proxy": "",
+      "enabled": false
+    }
+  ]
+}

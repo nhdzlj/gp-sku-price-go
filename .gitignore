@@ -1,0 +1,12 @@
+.env
+accounts.json
+backups/
+*.db
+*.log
+*.tsbuildinfo
+node_modules/
+frontend/dist/
+backend/gp-server
+backend/gp-loadtest
+*.exe
+.DS_Store

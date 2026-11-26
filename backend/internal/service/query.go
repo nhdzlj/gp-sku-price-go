@@ -1,0 +1,257 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"gp-sku-price-go/internal/fdfe"
+	"gp-sku-price-go/internal/model"
+	"gp-sku-price-go/internal/store"
+)
+
+type QueryService struct {
+	db           *store.DBStore
+	cache        *store.CacheQuotaStore
+	pool         *fdfe.AccountPool
+	client       *fdfe.Client
+	fx           *ExchangeRateService
+	defaultProxy string
+}
+
+func NewQueryService(
+	db *store.DBStore,
+	cache *store.CacheQuotaStore,
+	pool *fdfe.AccountPool,
+	client *fdfe.Client,
+	fx *ExchangeRateService,
+	defaultProxy string,
+) *QueryService {
+	return &QueryService{
+		db:           db,
+		cache:        cache,
+		pool:         pool,
+		client:       client,
+		fx:           fx,
+		defaultProxy: defaultProxy,
+	}
+}
+
+type QueryResponse struct {
+	PackageName string                 `json:"package_name"`
+	ProductType string                 `json:"product_type"`
+	Countries   []string               `json:"countries"`
+	AppMeta     *fdfe.AppMeta          `json:"app_meta"`
+	Results     []model.SkuPriceResult `json:"results"`
+}
+
+func (q *QueryService) cacheTTL(ctx context.Context) time.Duration {
+	secs := q.db.GetConfigInt(ctx, q.cache, "cache_ttl_seconds", 21600)
+	if secs <= 0 {
+		secs = 21600
+	}
+	return time.Duration(secs) * time.Second
+}
+
+func (q *QueryService) getCachedAppMeta(ctx context.Context, pkg, cc string) *fdfe.AppMeta {
+	if pkg == "" || cc == "" {
+		return nil
+	}
+	key := fmt.Sprintf("gp:appmeta:%s:%s", pkg, strings.ToUpper(cc))
+	if raw, ok := q.cache.Get(ctx, key); ok {
+		if raw == "null" {
+			return nil
+		}
+		var m fdfe.AppMeta
+		if err := json.Unmarshal([]byte(raw), &m); err == nil {
+			return &m
+		}
+	}
+	meta := fdfe.FetchAppMeta(pkg, cc, "en", q.defaultProxy)
+	if meta != nil {
+		if b, err := json.Marshal(meta); err == nil {
+			q.cache.Put(ctx, key, string(b), 6*time.Hour)
+		}
+	} else {
+		q.cache.Put(ctx, key, "null", 30*time.Minute)
+	}
+	return meta
+}
+
+func (q *QueryService) ExecuteForUser(
+	ctx context.Context,
+	userID int64,
+	targetPkgs []string,
+	skuIDs []string,
+	productType string,
+	countries []string,
+	forceRefresh bool,
+	withMeta bool,
+) QueryResponse {
+	ptype := strings.ToUpper(strings.TrimSpace(productType))
+	if ptype == "" {
+		ptype = "INAPP"
+	}
+
+	type missTask struct {
+		pkg      string
+		cc       string
+		missSkus []string
+	}
+
+	var results []model.SkuPriceResult
+	var tasks []missTask
+
+	for _, pkg := range targetPkgs {
+		for _, cc := range countries {
+			upperCC := strings.ToUpper(strings.TrimSpace(cc))
+			var miss []string
+			for _, sku := range skuIDs {
+				if !forceRefresh {
+					if cached, ok := q.cache.GetCachedSku(ctx, pkg, sku, ptype, upperCC); ok {
+						hit := *cached
+						hit.Source = "redis_cache"
+						results = append(results, hit)
+						continue
+					}
+				}
+				miss = append(miss, sku)
+			}
+			if len(miss) > 0 {
+				tasks = append(tasks, missTask{pkg: pkg, cc: upperCC, missSkus: miss})
+			}
+		}
+	}
+
+	ttl := q.cacheTTL(ctx)
+
+	if len(tasks) > 0 {
+		var wg sync.WaitGroup
+		var resMu sync.Mutex
+		for _, t := range tasks {
+			task := t
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				liveRows := q.fetchCountryLive(task.pkg, task.missSkus, ptype, task.cc)
+				resMu.Lock()
+				results = append(results, liveRows...)
+				resMu.Unlock()
+
+				for _, item := range liveRows {
+					q.db.SaveSnapshot(ctx, userID, item)
+					if item.Purchasable {
+						title := ""
+						if item.Title != nil {
+							title = *item.Title
+						}
+						q.db.AutoRecordCatalogIfAbsentName(ctx, item.PackageName, item.SkuID, ptype, title)
+						q.cache.CacheSku(ctx, task.pkg, item.SkuID, ptype, task.cc, item, ttl)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	var appMeta *fdfe.AppMeta
+	if withMeta && len(targetPkgs) == 1 && len(countries) > 0 {
+		appMeta = q.getCachedAppMeta(ctx, targetPkgs[0], countries[0])
+	}
+
+	for i := range results {
+		if results[i].Purchasable {
+			results[i].CnyPrice = q.fx.ConvertToCny(ctx, results[i].Price, results[i].CurrencyCode)
+		} else {
+			results[i].CnyPrice = nil
+		}
+	}
+
+	if len(countries) > 1 && len(results) > 1 {
+		sort.SliceStable(results, func(i, j int) bool {
+			ca := results[i].CnyPrice
+			cb := results[j].CnyPrice
+			if ca == nil && cb == nil {
+				return false
+			}
+			if ca == nil {
+				return false
+			}
+			if cb == nil {
+				return true
+			}
+			return *ca < *cb
+		})
+	}
+
+	if results == nil {
+		results = []model.SkuPriceResult{}
+	}
+
+	return QueryResponse{
+		PackageName: strings.Join(targetPkgs, ", "),
+		ProductType: ptype,
+		Countries:   countries,
+		AppMeta:     appMeta,
+		Results:     results,
+	}
+}
+
+func (q *QueryService) fetchCountryLive(pkg string, skus []string, ptype, cc string) []model.SkuPriceResult {
+	candidates := q.pool.GetCandidates(cc)
+	if len(candidates) == 0 {
+		errMsg := fmt.Sprintf("号码池中暂无 [%s] 国家的可用 Google 账号（未配置或已禁用/熔断）", cc)
+		out := make([]model.SkuPriceResult, 0, len(skus))
+		for _, sku := range skus {
+			e := errMsg
+			out = append(out, model.SkuPriceResult{
+				PackageName:        pkg,
+				SkuID:              sku,
+				ProductType:        ptype,
+				CountryCode:        cc,
+				Purchasable:        false,
+				SubscriptionPhases: []model.SubscriptionPhase{},
+				Source:             "account_missing",
+				Error:              &e,
+			})
+		}
+		return out
+	}
+
+	var lastErr error
+	for _, acc := range candidates {
+		items, err := q.client.QuerySkuDetails(acc, pkg, skus, ptype)
+		if err == nil {
+			acc.RecordSuccess()
+			_ = q.pool.SaveAll()
+			return items
+		}
+		acc.RecordFailure(err.Error())
+		_ = q.pool.SaveAll()
+		lastErr = err
+	}
+
+	errText := "该国家所有候选 Google 账号均请求失败"
+	if lastErr != nil {
+		errText = lastErr.Error()
+	}
+	out := make([]model.SkuPriceResult, 0, len(skus))
+	for _, sku := range skus {
+		e := errText
+		out = append(out, model.SkuPriceResult{
+			PackageName:        pkg,
+			SkuID:              sku,
+			ProductType:        ptype,
+			CountryCode:        cc,
+			Purchasable:        false,
+			SubscriptionPhases: []model.SubscriptionPhase{},
+			Source:             "fdfe_error",
+			Error:              &e,
+		})
+	}
+	return out
+}
