@@ -978,6 +978,41 @@ func (s *DBStore) InsertGpAccountDB(ctx context.Context, a model.GpAccountPool) 
 	return res.LastInsertId()
 }
 
+func (s *DBStore) ReplaceGpAccountsDB(ctx context.Context, items []model.GpAccountPool) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM gp_account_pool`); err != nil {
+		return err
+	}
+	for _, a := range items {
+		lang := strings.TrimSpace(a.AcceptLanguage)
+		if lang == "" {
+			lang = "en-US"
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO gp_account_pool (country_code, label, email, gsf_id, aas_token_enc, auth_token_enc, accept_language, enabled, fail_count, last_error)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			strings.ToUpper(strings.TrimSpace(a.CountryCode)),
+			a.Label,
+			a.Email,
+			a.GsfID,
+			a.AasTokenEnc,
+			a.AuthTokenEnc,
+			lang,
+			a.Enabled,
+			a.FailCount,
+			truncateStr(a.LastError, 500),
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (s *DBStore) ListGames(ctx context.Context) ([]model.SkuGame, error) {
 	rows, err := s.DB.QueryContext(ctx,
 		`SELECT id, game_name, COALESCE(package_name,''), sort_order, COALESCE(created_at, NOW())

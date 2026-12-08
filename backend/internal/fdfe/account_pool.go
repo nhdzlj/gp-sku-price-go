@@ -2,12 +2,14 @@ package fdfe
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -30,6 +32,143 @@ const (
 	MaxFailCount          = 3
 	MinRequestIntervalSec = 1.5
 )
+
+var (
+	AuthMaxRetries   = 2
+	AuthRetryBackoff = 400 * time.Millisecond
+)
+
+// TransientNetworkError represents a proxy/SSL/TCP jitter or upstream 5xx/429 error
+// that is NOT caused by invalid Google account credentials and should NOT trip the circuit breaker.
+type TransientNetworkError struct {
+	Msg   string
+	Cause error
+}
+
+func (e *TransientNetworkError) Error() string {
+	if e.Cause != nil {
+		return fmt.Sprintf("%s: %v", e.Msg, e.Cause)
+	}
+	return e.Msg
+}
+
+func (e *TransientNetworkError) Unwrap() error {
+	return e.Cause
+}
+
+func IsTransientHTTPStatus(code int) bool {
+	switch code {
+	case http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func IsTransientError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var te *TransientNetworkError
+	if errors.As(err, &te) {
+		return true
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	transientKeywords := []string{
+		"tls:",
+		"ssl",
+		"unexpected eof",
+		"eof",
+		"timeout",
+		"timed out",
+		"connection reset",
+		"connection refused",
+		"connection aborted",
+		"broken pipe",
+		"proxyconnect",
+		"server closed idle connection",
+		"temporary failure in name resolution",
+		"no such host",
+	}
+	for _, kw := range transientKeywords {
+		if strings.Contains(msg, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func doRequestWithRetry(
+	hc *http.Client,
+	buildReq func() (*http.Request, error),
+	retries int,
+	backoff time.Duration,
+	label string,
+) (int, []byte, error) {
+	if retries < 0 {
+		retries = 0
+	}
+	var lastErr error
+	for attempt := 0; attempt <= retries; attempt++ {
+		req, err := buildReq()
+		if err != nil {
+			return 0, nil, err
+		}
+		resp, err := hc.Do(req)
+		if err != nil {
+			lastErr = err
+			hc.CloseIdleConnections()
+			if attempt < retries {
+				if backoff > 0 {
+					time.Sleep(backoff * time.Duration(attempt+1))
+				}
+				continue
+			}
+			return 0, nil, &TransientNetworkError{Msg: "代理或网络抖动", Cause: err}
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			hc.CloseIdleConnections()
+			if attempt < retries {
+				if backoff > 0 {
+					time.Sleep(backoff * time.Duration(attempt+1))
+				}
+				continue
+			}
+			return 0, nil, &TransientNetworkError{Msg: "读取响应时网络中断", Cause: readErr}
+		}
+		if IsTransientHTTPStatus(resp.StatusCode) {
+			if attempt < retries {
+				if backoff > 0 {
+					time.Sleep(backoff * time.Duration(attempt+1))
+				}
+				continue
+			}
+			return resp.StatusCode, body, &TransientNetworkError{
+				Msg: fmt.Sprintf("%s 网关暂时不可用 (HTTP %d)", label, resp.StatusCode),
+			}
+		}
+		return resp.StatusCode, body, nil
+	}
+	return 0, nil, &TransientNetworkError{Msg: "代理或网络抖动", Cause: lastErr}
+}
 
 var (
 	clientCacheMu sync.Mutex
@@ -121,23 +260,24 @@ type PublicAccount struct {
 }
 
 type AccountConfig struct {
-	mu             sync.Mutex
-	ID             string
-	CountryCode    string
-	Label          string
-	Email          string
-	GsfID          string
-	AuthToken      string
-	AasToken       string
-	TokenType      string
-	AcceptLanguage string
-	Proxy          string
-	Enabled        bool
-	TokenExpiresAt float64
-	FailCount      int
-	LastError      string
-	LastRequestAt  time.Time
-	DefaultProxy   string
+	mu                  sync.Mutex
+	ID                  string
+	CountryCode         string
+	Label               string
+	Email               string
+	GsfID               string
+	AuthToken           string
+	AasToken            string
+	TokenType           string
+	AcceptLanguage      string
+	Proxy               string
+	Enabled             bool
+	TokenExpiresAt      float64
+	FailCount           int
+	LastError           string
+	LastRequestAt       time.Time
+	DefaultProxy        string
+	MinIntervalOverride *time.Duration
 }
 
 func (a *AccountConfig) normalize() {
@@ -228,15 +368,37 @@ func (a *AccountConfig) RecordFailure(errMsg string) {
 	}
 }
 
+func (a *AccountConfig) RecordTransientError(errMsg string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.LastRequestAt = time.Now()
+	a.LastError = "[网络/代理抖动，未计入熔断] " + errMsg
+}
+
+func (a *AccountConfig) RecordError(err error) {
+	if err == nil {
+		return
+	}
+	if IsTransientError(err) {
+		a.RecordTransientError(err.Error())
+	} else {
+		a.RecordFailure(err.Error())
+	}
+}
+
 // ThrottleWait enforces per-account request interval without holding the global pool lock.
 func (a *AccountConfig) ThrottleWait() {
 	a.mu.Lock()
 	last := a.LastRequestAt
+	override := a.MinIntervalOverride
 	a.mu.Unlock()
 	if last.IsZero() {
 		return
 	}
 	minInterval := time.Duration(MinRequestIntervalSec * float64(time.Second))
+	if override != nil {
+		minInterval = *override
+	}
 	if elapsed := time.Since(last); elapsed < minInterval {
 		time.Sleep(minInterval - elapsed)
 	}
@@ -244,29 +406,31 @@ func (a *AccountConfig) ThrottleWait() {
 
 func PerformAndroidCheckin(locale, proxyURL, defaultProxy string, timeout time.Duration) (*CheckinResult, error) {
 	payload := EncodeCheckinRequest(locale, "America/New_York")
-	req, err := http.NewRequest(http.MethodPost, CheckinURL, bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/x-protobuffer")
-	req.Header.Set("User-Agent", "Android-Checkin/2.0 (husky AP2A.240905.003); gzip")
-
 	client := httpClientForProxy(proxyURL, defaultProxy, timeout)
-	resp, err := client.Do(req)
+	statusCode, body, err := doRequestWithRetry(
+		client,
+		func() (*http.Request, error) {
+			req, reqErr := http.NewRequest(http.MethodPost, CheckinURL, bytes.NewReader(payload))
+			if reqErr != nil {
+				return nil, reqErr
+			}
+			req.Header.Set("Content-Type", "application/x-protobuffer")
+			req.Header.Set("User-Agent", "Android-Checkin/2.0 (husky AP2A.240905.003); gzip")
+			return req, nil
+		},
+		AuthMaxRetries,
+		AuthRetryBackoff,
+		"Google Checkin",
+	)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
+	if statusCode != http.StatusOK {
 		msg := string(body)
 		if len(msg) > 200 {
 			msg = msg[:200]
 		}
-		return nil, fmt.Errorf("Google 设备注册 (Checkin) 失败 (HTTP %d): %s", resp.StatusCode, msg)
+		return nil, fmt.Errorf("Google 设备注册 (Checkin) 失败 (HTTP %d): %s", statusCode, msg)
 	}
 	return DecodeCheckinResponse(body)
 }
@@ -333,21 +497,28 @@ func (a *AccountConfig) exchangeOAuthToAAS(oauthToken string, timeout time.Durat
 		form.Set("Email", email)
 	}
 
-	req, err := http.NewRequest(http.MethodPost, AuthURL, strings.NewReader(form.Encode()))
+	encodedForm := form.Encode()
+	hc := httpClientForProxy(proxy, defProxy, timeout)
+	statusCode, raw, err := doRequestWithRetry(
+		hc,
+		func() (*http.Request, error) {
+			req, reqErr := http.NewRequest(http.MethodPost, AuthURL, strings.NewReader(encodedForm))
+			if reqErr != nil {
+				return nil, reqErr
+			}
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set("User-Agent", "GoogleAuth/1.4 (husky AP2A.240905.003); gzip")
+			req.Header.Set("device", gsfID)
+			req.Header.Set("app", "com.google.android.gms")
+			return req, nil
+		},
+		AuthMaxRetries,
+		AuthRetryBackoff,
+		"Google Auth",
+	)
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("User-Agent", "GoogleAuth/1.4 (husky AP2A.240905.003); gzip")
-	req.Header.Set("device", gsfID)
-	req.Header.Set("app", "com.google.android.gms")
-
-	resp, err := httpClientForProxy(proxy, defProxy, timeout).Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
 	kv := parseAuthKV(string(raw))
 	tok, ok := kv["Token"]
 	if !ok || tok == "" {
@@ -358,7 +529,7 @@ func (a *AccountConfig) exchangeOAuthToAAS(oauthToken string, timeout time.Durat
 				errMsg = errMsg[:300]
 			}
 		}
-		return "", fmt.Errorf("oauth2_4 换取 AAS 令牌失败 (HTTP %d): %s", resp.StatusCode, errMsg)
+		return "", fmt.Errorf("oauth2_4 换取 AAS 令牌失败 (HTTP %d): %s", statusCode, errMsg)
 	}
 	return tok, nil
 }
@@ -389,21 +560,28 @@ func (a *AccountConfig) RefreshFromAAS(timeout time.Duration) (string, error) {
 	form.Set("lang", lang)
 	form.Set("sdk_version", "34")
 
-	req, err := http.NewRequest(http.MethodPost, AuthURL, strings.NewReader(form.Encode()))
+	encodedForm := form.Encode()
+	hc := httpClientForProxy(proxy, defProxy, timeout)
+	statusCode, raw, err := doRequestWithRetry(
+		hc,
+		func() (*http.Request, error) {
+			req, reqErr := http.NewRequest(http.MethodPost, AuthURL, strings.NewReader(encodedForm))
+			if reqErr != nil {
+				return nil, reqErr
+			}
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set("User-Agent", "GoogleAuth/1.4 (husky AP2A.240905.003); gzip")
+			req.Header.Set("device", gsfID)
+			req.Header.Set("app", "com.android.vending")
+			return req, nil
+		},
+		AuthMaxRetries,
+		AuthRetryBackoff,
+		"Google Auth",
+	)
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("User-Agent", "GoogleAuth/1.4 (husky AP2A.240905.003); gzip")
-	req.Header.Set("device", gsfID)
-	req.Header.Set("app", "com.android.vending")
-
-	resp, err := httpClientForProxy(proxy, defProxy, timeout).Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
 	kv := parseAuthKV(string(raw))
 	authTok, ok := kv["Auth"]
 	if !ok || authTok == "" {
@@ -417,7 +595,7 @@ func (a *AccountConfig) RefreshFromAAS(timeout time.Duration) (string, error) {
 		a.mu.Lock()
 		a.LastError = "AAS 换取令牌失败: " + errMsg
 		a.mu.Unlock()
-		return "", fmt.Errorf("AAS 换取访问令牌失败 (HTTP %d): %s", resp.StatusCode, errMsg)
+		return "", fmt.Errorf("AAS 换取访问令牌失败 (HTTP %d): %s", statusCode, errMsg)
 	}
 
 	exp := float64(time.Now().Unix() + 3000)
@@ -498,6 +676,7 @@ type AccountPool struct {
 	mu           sync.Mutex
 	accounts     []*AccountConfig
 	rrIndex      map[string]int
+	lastModTime  time.Time
 }
 
 func NewAccountPool(accountsPath, defaultProxy string) (*AccountPool, error) {
@@ -512,20 +691,38 @@ func NewAccountPool(accountsPath, defaultProxy string) (*AccountPool, error) {
 	return p, nil
 }
 
+func (p *AccountPool) fileModTime() time.Time {
+	if p.accountsPath == "" {
+		return time.Time{}
+	}
+	st, err := os.Stat(p.accountsPath)
+	if err != nil {
+		return time.Time{}
+	}
+	return st.ModTime()
+}
+
 func (p *AccountPool) Reload() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.reloadLocked()
+}
+
+func (p *AccountPool) reloadLocked() error {
 	p.accounts = nil
 	if p.accountsPath == "" {
+		p.lastModTime = time.Time{}
 		return nil
 	}
 	raw, err := os.ReadFile(p.accountsPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			p.lastModTime = time.Time{}
 			return nil
 		}
 		return err
 	}
+	p.lastModTime = p.fileModTime()
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 {
 		return nil
@@ -567,6 +764,16 @@ func (p *AccountPool) Reload() error {
 	return nil
 }
 
+func (p *AccountPool) reloadIfChangedLocked() {
+	if p.accountsPath == "" {
+		return
+	}
+	mt := p.fileModTime()
+	if !mt.Equal(p.lastModTime) {
+		_ = p.reloadLocked()
+	}
+}
+
 func (p *AccountPool) saveLocked() error {
 	if p.accountsPath == "" {
 		return nil
@@ -586,7 +793,11 @@ func (p *AccountPool) saveLocked() error {
 		return err
 	}
 	// Write directly instead of atomic rename so single-file Docker bind mounts remain writable without EBUSY.
-	return os.WriteFile(p.accountsPath, data, 0644)
+	if err := os.WriteFile(p.accountsPath, data, 0644); err != nil {
+		return err
+	}
+	p.lastModTime = p.fileModTime()
+	return nil
 }
 
 func (p *AccountPool) SaveAll() error {
@@ -597,6 +808,7 @@ func (p *AccountPool) SaveAll() error {
 
 func (p *AccountPool) ListAccounts() []PublicAccount {
 	p.mu.Lock()
+	p.reloadIfChangedLocked()
 	accs := append([]*AccountConfig(nil), p.accounts...)
 	p.mu.Unlock()
 	out := make([]PublicAccount, 0, len(accs))
@@ -606,8 +818,38 @@ func (p *AccountPool) ListAccounts() []PublicAccount {
 	return out
 }
 
+func (p *AccountPool) ReadyCount() int64 {
+	p.mu.Lock()
+	p.reloadIfChangedLocked()
+	accs := append([]*AccountConfig(nil), p.accounts...)
+	p.mu.Unlock()
+	var n int64
+	for _, a := range accs {
+		if a.IsReady() {
+			n++
+		}
+	}
+	return n
+}
+
+func (p *AccountPool) ExportStorageSnapshot() []AccountStorageSnapshot {
+	p.mu.Lock()
+	p.reloadIfChangedLocked()
+	accs := append([]*AccountConfig(nil), p.accounts...)
+	p.mu.Unlock()
+	out := make([]AccountStorageSnapshot, 0, len(accs))
+	for _, a := range accs {
+		st := a.ToStorage()
+		out = append(out, AccountStorageSnapshot(st))
+	}
+	return out
+}
+
+type AccountStorageSnapshot accountStorage
+
 func (p *AccountPool) ConfiguredCountries() []string {
 	p.mu.Lock()
+	p.reloadIfChangedLocked()
 	accs := append([]*AccountConfig(nil), p.accounts...)
 	p.mu.Unlock()
 	seen := make(map[string]struct{})
@@ -632,20 +874,21 @@ type CountryCount struct {
 
 func (p *AccountPool) CountryCounts() map[string][2]int {
 	p.mu.Lock()
+	p.reloadIfChangedLocked()
 	accs := append([]*AccountConfig(nil), p.accounts...)
 	p.mu.Unlock()
 	counts := make(map[string][2]int)
 	for _, a := range accs {
 		a.mu.Lock()
 		cc := a.CountryCode
-		enabled := a.Enabled
+		ready := a.Enabled && (a.AuthToken != "" || a.AasToken != "")
 		a.mu.Unlock()
 		if cc == "" {
 			continue
 		}
 		arr := counts[cc]
 		arr[1]++
-		if enabled {
+		if ready {
 			arr[0]++
 		}
 		counts[cc] = arr
@@ -797,6 +1040,7 @@ func (p *AccountPool) DeleteAccount(accID string) (bool, error) {
 func (p *AccountPool) GetCandidates(countryCode string) []*AccountConfig {
 	cc := strings.ToUpper(strings.TrimSpace(countryCode))
 	p.mu.Lock()
+	p.reloadIfChangedLocked()
 	var ready []*AccountConfig
 	for _, a := range p.accounts {
 		if a.CountryCode == cc && a.IsReady() {
@@ -858,7 +1102,7 @@ func (p *AccountPool) CheckinMissing(timeout time.Duration) map[string]int {
 	failed := 0
 	for _, acc := range targets {
 		if _, err := acc.EnsureGsfID(timeout); err != nil {
-			acc.RecordFailure(err.Error())
+			acc.RecordError(err)
 			failed++
 		} else {
 			acc.RecordSuccess()

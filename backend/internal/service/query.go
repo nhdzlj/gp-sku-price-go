@@ -230,7 +230,7 @@ func (q *QueryService) fetchCountryLive(pkg string, skus []string, ptype, cc str
 			_ = q.pool.SaveAll()
 			return items
 		}
-		acc.RecordFailure(err.Error())
+		acc.RecordError(err)
 		_ = q.pool.SaveAll()
 		lastErr = err
 	}

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -184,4 +186,207 @@ func TestAccountPoolCRUDRoundRobinAndCircuitBreaker(t *testing.T) {
 
 	// Verify valid JSON saved
 	_ = json.Valid([]byte("{}"))
+}
+
+func TestTransientConnectionResetAnd502RetrySucceeds(t *testing.T) {
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&calls, 1)
+		if n == 1 {
+			if hj, ok := w.(http.Hijacker); ok {
+				conn, _, err := hj.Hijack()
+				if err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+		if n == 2 {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("Bad Gateway"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		sampleJSON := `{"productId":"pack_001","type":"inapp","price":"$9.99","price_amount_micros":9990000,"price_currency_code":"USD","title":"Starter Pack"}`
+		_, _ = w.Write(buildMockGoogleApiResponse([]string{sampleJSON}, nil, ""))
+	}))
+	defer srv.Close()
+
+	zero := time.Duration(0)
+	acc := &AccountConfig{
+		CountryCode:         "US",
+		GsfID:               "1234567890abcdef",
+		AuthToken:           "dummy_token",
+		Enabled:             true,
+		MinIntervalOverride: &zero,
+	}
+	acc.normalize()
+
+	c := NewClient(5 * time.Second)
+	c.Endpoint = srv.URL
+	c.HTTPClient = srv.Client()
+	c.MaxRetries = 2
+	c.RetryBackoff = 0
+
+	res, err := c.QuerySkuDetails(acc, "com.example.game", []string{"pack_001"}, "INAPP")
+	if err != nil {
+		t.Fatalf("expected transient retry to succeed, got error: %v", err)
+	}
+	acc.RecordSuccess()
+	if atomic.LoadInt32(&calls) != 3 || len(res) != 1 || !res[0].Purchasable || *res[0].Price != 9.99 {
+		t.Fatalf("unexpected retry result: calls=%d res=%+v", calls, res)
+	}
+	if !acc.Enabled || acc.FailCount != 0 {
+		t.Fatalf("expected account healthy: enabled=%v failCount=%d", acc.Enabled, acc.FailCount)
+	}
+}
+
+func TestTransientFailuresDoNotTripCircuitBreaker(t *testing.T) {
+	var round int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := atomic.LoadInt32(&round)
+		if cur < 3 {
+			if hj, ok := w.(http.Hijacker); ok {
+				conn, _, err := hj.Hijack()
+				if err == nil {
+					_ = conn.Close()
+					return
+				}
+			}
+		}
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = w.Write([]byte("Upstream proxy EOF"))
+	}))
+	defer srv.Close()
+
+	zero := time.Duration(0)
+	acc := &AccountConfig{
+		CountryCode:         "US",
+		GsfID:               "1234567890abcdef",
+		AuthToken:           "dummy_token",
+		Enabled:             true,
+		MinIntervalOverride: &zero,
+	}
+	acc.normalize()
+
+	c := NewClient(5 * time.Second)
+	c.Endpoint = srv.URL
+	c.HTTPClient = srv.Client()
+	c.MaxRetries = 1
+	c.RetryBackoff = 0
+
+	// 5 consecutive transient failure rounds (> MaxFailCount=3)
+	for i := int32(0); i < 5; i++ {
+		atomic.StoreInt32(&round, i)
+		_, err := c.QuerySkuDetails(acc, "com.example.game", []string{"pack_001"}, "INAPP")
+		if err == nil {
+			t.Fatalf("expected error on round %d", i)
+		}
+		var te *TransientNetworkError
+		if !errors.As(err, &te) {
+			t.Fatalf("expected TransientNetworkError on round %d, got %T: %v", i, err, err)
+		}
+		acc.RecordError(err)
+	}
+
+	if !acc.Enabled || acc.FailCount != 0 {
+		t.Fatalf("expected account NOT disabled after transient network errors: enabled=%v failCount=%d lastErr=%s", acc.Enabled, acc.FailCount, acc.LastError)
+	}
+	if !strings.Contains(acc.LastError, "网络/代理抖动，未计入熔断") {
+		t.Fatalf("expected transient error prefix in LastError, got: %s", acc.LastError)
+	}
+}
+
+func TestTrueAuth403AndBillingUnavailableTripCircuitBreaker(t *testing.T) {
+	var round int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := atomic.LoadInt32(&round)
+		switch cur {
+		case 0:
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("Forbidden"))
+		case 1:
+			w.WriteHeader(http.StatusOK)
+			code := 3
+			_, _ = w.Write(buildMockGoogleApiResponse(nil, &code, "Billing Unavailable"))
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("Unauthorized"))
+		}
+	}))
+	defer srv.Close()
+
+	zero := time.Duration(0)
+	acc := &AccountConfig{
+		CountryCode:         "TR",
+		GsfID:               "1234567890abcdef",
+		AuthToken:           "bad_token",
+		Enabled:             true,
+		MinIntervalOverride: &zero,
+	}
+	acc.normalize()
+
+	c := NewClient(5 * time.Second)
+	c.Endpoint = srv.URL
+	c.HTTPClient = srv.Client()
+	c.MaxRetries = 1
+	c.RetryBackoff = 0
+
+	for i := int32(0); i < 3; i++ {
+		atomic.StoreInt32(&round, i)
+		_, err := c.QuerySkuDetails(acc, "com.example.game", []string{"pack_001"}, "INAPP")
+		if err == nil {
+			t.Fatalf("expected error on round %d", i)
+		}
+		if IsTransientError(err) {
+			t.Fatalf("expected non-transient error on round %d, got: %v", i, err)
+		}
+		acc.RecordError(err)
+	}
+
+	if acc.Enabled || acc.FailCount != 3 || !strings.Contains(acc.LastError, "AUTO-DISABLED") {
+		t.Fatalf("expected account auto-disabled after 3 real auth/billing errors: enabled=%v failCount=%d lastErr=%s", acc.Enabled, acc.FailCount, acc.LastError)
+	}
+}
+
+func TestAccountPoolHotReloadAndCountryCountsAfterDelete(t *testing.T) {
+	dir := t.TempDir()
+	accPath := filepath.Join(dir, "accounts.json")
+	pool, err := NewAccountPool(accPath, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	usAcc, err := pool.AddAccount(AccountInput{CountryCode: "US", GsfID: "111", AuthToken: "tok_us"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ngAcc, err := pool.AddAccount(AccountInput{CountryCode: "NG", GsfID: "222", AuthToken: "tok_ng"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if counts := pool.CountryCounts(); counts["US"][0] != 1 || counts["NG"][0] != 1 {
+		t.Fatalf("expected US and NG ready counts=1, got %+v", counts)
+	}
+
+	// Delete NG via API
+	if ok, err := pool.DeleteAccount(ngAcc.ID); err != nil || !ok {
+		t.Fatalf("DeleteAccount failed: ok=%v err=%v", ok, err)
+	}
+	if _, exists := pool.CountryCounts()["NG"]; exists {
+		t.Fatalf("expected NG removed from CountryCounts after delete")
+	}
+
+	// Simulate external file edit on disk (replacing US with JP)
+	extJSON := `{"accounts":[{"id":"` + usAcc.ID + `","country_code":"JP","gsf_id":"333","auth_token":"tok_jp","enabled":true}]}`
+	if err := os.WriteFile(accPath, []byte(extJSON), 0644); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(3 * time.Second)
+	_ = os.Chtimes(accPath, future, future)
+
+	counts := pool.CountryCounts()
+	if _, hasUS := counts["US"]; hasUS || counts["JP"][0] != 1 {
+		t.Fatalf("expected hot-reloaded CountryCounts to contain only JP=1, got %+v", counts)
+	}
 }

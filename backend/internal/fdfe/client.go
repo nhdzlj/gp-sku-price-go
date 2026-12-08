@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -23,9 +22,11 @@ const (
 
 // Client queries Google Play FDFE skuDetails endpoint directly.
 type Client struct {
-	Timeout    time.Duration
-	Endpoint   string // allows test override; defaults to URLSkuDetails
-	HTTPClient *http.Client
+	Timeout      time.Duration
+	Endpoint     string // allows test override; defaults to URLSkuDetails
+	HTTPClient   *http.Client
+	MaxRetries   int
+	RetryBackoff time.Duration
 }
 
 func NewClient(timeout time.Duration) *Client {
@@ -33,8 +34,10 @@ func NewClient(timeout time.Duration) *Client {
 		timeout = 15 * time.Second
 	}
 	return &Client{
-		Timeout:  timeout,
-		Endpoint: URLSkuDetails,
+		Timeout:      timeout,
+		Endpoint:     URLSkuDetails,
+		MaxRetries:   2,
+		RetryBackoff: 400 * time.Millisecond,
 	}
 }
 
@@ -83,18 +86,21 @@ func (c *Client) doPost(acc *AccountConfig, payload []byte, token string) (int, 
 	if hc == nil {
 		hc = httpClientForProxy(proxy, defProxy, c.Timeout)
 	}
-	req, err := http.NewRequest(http.MethodPost, c.endpoint(), bytes.NewReader(payload))
-	if err != nil {
-		return 0, nil, err
-	}
-	req.Header = c.buildHeaders(acc, token)
-	resp, err := hc.Do(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	return resp.StatusCode, body, err
+	headers := c.buildHeaders(acc, token)
+	return doRequestWithRetry(
+		hc,
+		func() (*http.Request, error) {
+			req, err := http.NewRequest(http.MethodPost, c.endpoint(), bytes.NewReader(payload))
+			if err != nil {
+				return nil, err
+			}
+			req.Header = headers.Clone()
+			return req, nil
+		},
+		c.MaxRetries,
+		c.RetryBackoff,
+		"Google Play",
+	)
 }
 
 func (c *Client) postSkuDetails(

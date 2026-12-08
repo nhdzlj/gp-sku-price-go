@@ -538,25 +538,8 @@ func (h *QueryHandler) DeleteGame(c *gin.Context) {
 
 func (h *QueryHandler) AvailableCountries(c *gin.Context) {
 	p := security.CurrentPrincipal(c)
+	// Live AccountPool (accounts.json) is the single source of truth; do NOT union deleted MySQL rows.
 	counts := h.pool.CountryCounts()
-
-	// Fallback/union with MySQL gp_account_pool if pool has no entry for a country
-	if dbAccs, err := h.db.ListGpAccountsDB(c.Request.Context()); err == nil {
-		for _, a := range dbAccs {
-			cc := strings.ToUpper(strings.TrimSpace(a.CountryCode))
-			if cc == "" {
-				continue
-			}
-			arr := counts[cc]
-			if arr[1] == 0 {
-				arr[1]++
-				if a.Enabled == 1 {
-					arr[0]++
-				}
-				counts[cc] = arr
-			}
-		}
-	}
 
 	var allowedSet map[string]bool
 	allowed := strings.TrimSpace(p.User.AllowedCountries)

@@ -32,7 +32,37 @@ func (h *AdminHandler) Dashboard(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
+	if h.pool != nil {
+		stats["enabledGpAccounts"] = h.pool.ReadyCount()
+	}
 	c.JSON(http.StatusOK, stats)
+}
+
+func (h *AdminHandler) syncPoolToDB(c *gin.Context) {
+	if h.pool == nil || h.db == nil {
+		return
+	}
+	snaps := h.pool.ExportStorageSnapshot()
+	rows := make([]model.GpAccountPool, 0, len(snaps))
+	for _, s := range snaps {
+		enabled := 0
+		if s.Enabled {
+			enabled = 1
+		}
+		rows = append(rows, model.GpAccountPool{
+			CountryCode:    s.CountryCode,
+			Label:          s.Label,
+			Email:          s.Email,
+			GsfID:          s.GsfID,
+			AuthTokenEnc:   s.AuthToken,
+			AasTokenEnc:    s.AasToken,
+			AcceptLanguage: s.AcceptLanguage,
+			Enabled:        enabled,
+			FailCount:      s.FailCount,
+			LastError:      s.LastError,
+		})
+	}
+	_ = h.db.ReplaceGpAccountsDB(c.Request.Context(), rows)
 }
 
 func (h *AdminHandler) ListUsers(c *gin.Context) {
@@ -296,7 +326,9 @@ func (h *AdminHandler) BatchImportGpAccounts(c *gin.Context) {
 }
 
 func (h *AdminHandler) BatchCheckinGpAccounts(c *gin.Context) {
-	c.JSON(http.StatusOK, h.pool.CheckinMissing(15*time.Second))
+	res := h.pool.CheckinMissing(15 * time.Second)
+	h.syncPoolToDB(c)
+	c.JSON(http.StatusOK, res)
 }
 
 func (h *AdminHandler) ToggleGpAccount(c *gin.Context) {
@@ -315,6 +347,7 @@ func (h *AdminHandler) ToggleGpAccount(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "未找到该 Google 账号"})
 		return
 	}
+	h.syncPoolToDB(c)
 	c.JSON(http.StatusOK, gin.H{"message": "已更新", "account": acc.ToPublic()})
 }
 
@@ -329,6 +362,7 @@ func (h *AdminHandler) CheckinGpAccount(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "未找到该 Google 账号"})
 		return
 	}
+	h.syncPoolToDB(c)
 	c.JSON(http.StatusOK, gin.H{"account": acc.ToPublic()})
 }
 
@@ -343,6 +377,7 @@ func (h *AdminHandler) DeleteGpAccount(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "未找到该 Google 账号"})
 		return
 	}
+	h.syncPoolToDB(c)
 	c.JSON(http.StatusOK, gin.H{"deleted": id})
 }
 
