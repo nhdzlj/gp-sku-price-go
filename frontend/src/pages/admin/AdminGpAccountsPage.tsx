@@ -3,24 +3,28 @@ import { RefreshCw, Upload, Plus } from 'lucide-react'
 import http from '@/api/http'
 import { Modal } from '@/components/Modal'
 import { useToast } from '@/context/ToastContext'
+import { getCountryLabel, getCountryMeta } from '@/utils/countries'
+
+const EMPTY_FORM = {
+  countryCode: 'US',
+  label: '',
+  email: '',
+  gsfId: '',
+  authToken: '',
+  aasToken: '',
+  acceptLanguage: 'en-US',
+  proxy: ''
+}
 
 export function AdminGpAccountsPage() {
   const toast = useToast()
   const [accounts, setAccounts] = useState<any[]>([])
   const [countryFilter, setCountryFilter] = useState('')
-  const [openAdd, setOpenAdd] = useState(false)
+  const [openModal, setOpenModal] = useState(false)
+  const [editingId, setEditingId] = useState<string | null>(null)
   const [openBatch, setOpenBatch] = useState(false)
   const [batchJson, setBatchJson] = useState('')
-  const [form, setForm] = useState({
-    countryCode: 'US',
-    label: '',
-    email: '',
-    gsfId: '',
-    authToken: '',
-    aasToken: '',
-    acceptLanguage: 'en-US',
-    proxy: ''
-  })
+  const [form, setForm] = useState({ ...EMPTY_FORM })
 
   const load = async () => {
     const { data } = await http.get('/admin/gp-accounts')
@@ -34,23 +38,64 @@ export function AdminGpAccountsPage() {
   const filtered = useMemo(() => {
     const kw = countryFilter.trim().toLowerCase()
     if (!kw) return accounts
-    return accounts.filter(
-      (a) =>
-        String(a.countryCode || '').toLowerCase().includes(kw) ||
+    return accounts.filter((a) => {
+      const code = String(a.countryCode || '')
+      const zh = getCountryMeta(code).zh
+      return (
+        code.toLowerCase().includes(kw) ||
+        zh.toLowerCase().includes(kw) ||
         String(a.email || '').toLowerCase().includes(kw) ||
         String(a.label || '').toLowerCase().includes(kw)
-    )
+      )
+    })
   }, [accounts, countryFilter])
 
-  const addAccount = async () => {
+  const openCreate = () => {
+    setEditingId(null)
+    setForm({ ...EMPTY_FORM })
+    setOpenModal(true)
+  }
+
+  const openEdit = (row: any) => {
+    setEditingId(String(row.id))
+    setForm({
+      countryCode: row.countryCode || 'US',
+      label: row.label || '',
+      email: row.email || '',
+      gsfId: row.gsfId || '',
+      authToken: '',
+      aasToken: '',
+      acceptLanguage: row.acceptLanguage || 'en-US',
+      proxy: row.proxy || ''
+    })
+    setOpenModal(true)
+  }
+
+  const saveAccount = async () => {
     try {
-      await http.post('/admin/gp-accounts', form)
-      toast.success('已添加并同步至号码池')
-      setOpenAdd(false)
-      setForm({ countryCode: 'US', label: '', email: '', gsfId: '', authToken: '', aasToken: '', acceptLanguage: 'en-US', proxy: '' })
+      if (editingId) {
+        const payload: Record<string, any> = {
+          countryCode: form.countryCode.trim().toUpperCase(),
+          label: form.label.trim(),
+          email: form.email.trim(),
+          gsfId: form.gsfId.trim(),
+          acceptLanguage: form.acceptLanguage.trim() || 'en-US',
+          proxy: form.proxy.trim()
+        }
+        if (form.authToken.trim()) payload.authToken = form.authToken.trim()
+        if (form.aasToken.trim()) payload.aasToken = form.aasToken.trim()
+        await http.patch(`/admin/gp-accounts/${editingId}`, payload)
+        toast.success('账号信息已更新')
+      } else {
+        await http.post('/admin/gp-accounts', form)
+        toast.success('已添加并同步至号码池')
+      }
+      setOpenModal(false)
+      setEditingId(null)
+      setForm({ ...EMPTY_FORM })
       load()
     } catch (e: any) {
-      toast.error(e.response?.data?.error || '添加失败')
+      toast.error(e.response?.data?.error || '保存失败')
     }
   }
 
@@ -88,6 +133,10 @@ export function AdminGpAccountsPage() {
     load()
   }
 
+  const previewCountryName = form.countryCode.trim()
+    ? getCountryMeta(form.countryCode.trim()).zh
+    : '未填写'
+
   return (
     <div className="card overflow-hidden">
       <div className="card-header flex-wrap gap-2">
@@ -102,7 +151,7 @@ export function AdminGpAccountsPage() {
             className="input input-sm w-44"
             value={countryFilter}
             onChange={(e) => setCountryFilter(e.target.value)}
-            placeholder="按国家/邮箱筛选"
+            placeholder="按国家/邮箱/备注筛选"
           />
           <button onClick={load} className="btn btn-secondary btn-sm">
             <RefreshCw className="h-3.5 w-3.5" />
@@ -112,7 +161,7 @@ export function AdminGpAccountsPage() {
             <Upload className="h-3.5 w-3.5" />
             批量导入
           </button>
-          <button onClick={() => setOpenAdd(true)} className="btn btn-primary btn-sm">
+          <button onClick={openCreate} className="btn btn-primary btn-sm">
             <Plus className="h-3.5 w-3.5" />
             添加 Google 账号
           </button>
@@ -139,7 +188,7 @@ export function AdminGpAccountsPage() {
             {filtered.map((row) => (
               <tr key={row.id} className="hover:bg-slate-50">
                 <td className="px-3 py-2 font-mono">{row.id}</td>
-                <td className="px-3 py-2 font-bold">{row.countryCode}</td>
+                <td className="px-3 py-2 font-semibold">{getCountryLabel(row.countryCode)}</td>
                 <td className="px-3 py-2">{row.label || '-'}</td>
                 <td className="px-3 py-2">{row.email || '-'}</td>
                 <td className="px-3 py-2 font-mono">{row.gsfId || '待生成'}</td>
@@ -171,6 +220,9 @@ export function AdminGpAccountsPage() {
                 </td>
                 <td className="px-3 py-2">
                   <div className="flex gap-1">
+                    <button onClick={() => openEdit(row)} className="btn btn-secondary btn-sm">
+                      编辑
+                    </button>
                     <button onClick={() => checkin(row.id)} className="btn btn-secondary btn-sm">
                       生成GSF
                     </button>
@@ -189,15 +241,15 @@ export function AdminGpAccountsPage() {
       </div>
 
       <Modal
-        open={openAdd}
-        title="添加 Google 账号到号码池"
-        onClose={() => setOpenAdd(false)}
+        open={openModal}
+        title={editingId ? '编辑 Google 账号' : '添加 Google 账号到号码池'}
+        onClose={() => setOpenModal(false)}
         footer={
           <div className="ml-auto flex gap-2">
-            <button onClick={() => setOpenAdd(false)} className="btn btn-secondary">
+            <button onClick={() => setOpenModal(false)} className="btn btn-secondary">
               取消
             </button>
-            <button onClick={addAccount} className="btn btn-primary">
+            <button onClick={saveAccount} className="btn btn-primary">
               保存
             </button>
           </div>
@@ -206,7 +258,15 @@ export function AdminGpAccountsPage() {
         <div className="space-y-2.5 text-xs">
           <div>
             <label className="mb-1 block font-medium text-slate-700">国家代码</label>
-            <input className="input" value={form.countryCode} onChange={(e) => setForm({ ...form, countryCode: e.target.value })} placeholder="US / JP / KR / IQ" />
+            <input
+              className="input"
+              value={form.countryCode}
+              onChange={(e) => setForm({ ...form, countryCode: e.target.value })}
+              placeholder="标准2位代码，如 US / JP / DZ / TZ / BO"
+            />
+            <p className="mt-1 text-[11px] text-slate-500">
+              识别国家：<strong>{previewCountryName}</strong>（建议使用 ISO 2 位代码，如阿尔及利亚填 DZ、坦桑尼亚填 TZ）
+            </p>
           </div>
           <div>
             <label className="mb-1 block font-medium text-slate-700">备注</label>
@@ -222,11 +282,21 @@ export function AdminGpAccountsPage() {
           </div>
           <div>
             <label className="mb-1 block font-medium text-slate-700">Auth Token</label>
-            <input className="input" value={form.authToken} onChange={(e) => setForm({ ...form, authToken: e.target.value })} />
+            <input
+              className="input"
+              value={form.authToken}
+              onChange={(e) => setForm({ ...form, authToken: e.target.value })}
+              placeholder={editingId ? '留空保持原 Token 不变' : ''}
+            />
           </div>
           <div>
             <label className="mb-1 block font-medium text-slate-700">AAS Token</label>
-            <input className="input" value={form.aasToken} onChange={(e) => setForm({ ...form, aasToken: e.target.value })} placeholder="aas_et/..." />
+            <input
+              className="input"
+              value={form.aasToken}
+              onChange={(e) => setForm({ ...form, aasToken: e.target.value })}
+              placeholder={editingId ? '留空保持原 AAS Token 不变' : 'aas_et/...'}
+            />
           </div>
           <div>
             <label className="mb-1 block font-medium text-slate-700">语言头</label>

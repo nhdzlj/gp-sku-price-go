@@ -980,6 +980,11 @@ func (p *AccountPool) UpdateAccount(accID string, patch map[string]any) (*Accoun
 			if cc != "" {
 				acc.CountryCode = cc
 			}
+		} else if v, ok := patch["countryCode"]; ok {
+			cc := strings.ToUpper(strings.TrimSpace(fmt.Sprint(v)))
+			if cc != "" {
+				acc.CountryCode = cc
+			}
 		}
 		if v, ok := patch["label"]; ok {
 			acc.Label = strings.TrimSpace(fmt.Sprint(v))
@@ -989,15 +994,27 @@ func (p *AccountPool) UpdateAccount(accID string, patch map[string]any) (*Accoun
 		}
 		if v, ok := patch["gsf_id"]; ok {
 			acc.GsfID = strings.TrimSpace(fmt.Sprint(v))
+		} else if v, ok := patch["gsfId"]; ok {
+			acc.GsfID = strings.TrimSpace(fmt.Sprint(v))
 		}
 		if v, ok := patch["auth_token"]; ok && strings.TrimSpace(fmt.Sprint(v)) != "" {
+			acc.AuthToken = strings.TrimSpace(fmt.Sprint(v))
+			acc.TokenExpiresAt = 0
+		} else if v, ok := patch["authToken"]; ok && strings.TrimSpace(fmt.Sprint(v)) != "" {
 			acc.AuthToken = strings.TrimSpace(fmt.Sprint(v))
 			acc.TokenExpiresAt = 0
 		}
 		if v, ok := patch["aas_token"]; ok && strings.TrimSpace(fmt.Sprint(v)) != "" {
 			acc.AasToken = strings.TrimSpace(fmt.Sprint(v))
+		} else if v, ok := patch["aasToken"]; ok && strings.TrimSpace(fmt.Sprint(v)) != "" {
+			acc.AasToken = strings.TrimSpace(fmt.Sprint(v))
 		}
 		if v, ok := patch["accept_language"]; ok {
+			lang := strings.TrimSpace(fmt.Sprint(v))
+			if lang != "" {
+				acc.AcceptLanguage = lang
+			}
+		} else if v, ok := patch["acceptLanguage"]; ok {
 			lang := strings.TrimSpace(fmt.Sprint(v))
 			if lang != "" {
 				acc.AcceptLanguage = lang
