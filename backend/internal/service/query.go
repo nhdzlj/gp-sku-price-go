@@ -106,12 +106,42 @@ func (q *QueryService) ExecuteForUser(
 	var results []model.SkuPriceResult
 	var tasks []missTask
 
+	// Pre-warm Play Store country availability concurrently across all (pkg, country) pairs
+	type availPair struct{ pkg, cc string }
+	var pairs []availPair
+	seenPairs := make(map[string]bool)
 	for _, pkg := range targetPkgs {
 		for _, cc := range countries {
 			upperCC := strings.ToUpper(strings.TrimSpace(cc))
 			if forceRefresh {
 				q.cache.Delete(ctx, q.availCacheKey(pkg, upperCC))
 			}
+			pk := pkg + "|" + upperCC
+			if !seenPairs[pk] {
+				seenPairs[pk] = true
+				pairs = append(pairs, availPair{pkg: pkg, cc: upperCC})
+			}
+		}
+	}
+	if len(pairs) > 1 {
+		sem := make(chan struct{}, 6)
+		var preWg sync.WaitGroup
+		for _, pr := range pairs {
+			pair := pr
+			preWg.Add(1)
+			go func() {
+				defer preWg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				_ = q.isCountryAvailable(ctx, pair.pkg, pair.cc)
+			}()
+		}
+		preWg.Wait()
+	}
+
+	for _, pkg := range targetPkgs {
+		for _, cc := range countries {
+			upperCC := strings.ToUpper(strings.TrimSpace(cc))
 			if !q.isCountryAvailable(ctx, pkg, upperCC) {
 				errMsg := "该应用未在此国家/地区 Google Play 上架"
 				for _, sku := range skuIDs {

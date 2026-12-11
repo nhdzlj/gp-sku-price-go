@@ -108,7 +108,7 @@ func CheckAppCountryAvailability(packageName, countryCode, defaultProxy string) 
 	gl := NormalizeGlCountry(countryCode)
 	u := "https://play.google.com/store/apps/details?id=" + url.QueryEscape(pkg) +
 		"&hl=en&gl=" + url.QueryEscape(gl)
-	hc := httpClientForProxy("", defaultProxy, 8*time.Second)
+	hc := httpClientForProxy("", defaultProxy, 14*time.Second)
 
 	for attempt := 0; attempt < 2; attempt++ {
 		req, err := http.NewRequest(http.MethodGet, u, nil)
