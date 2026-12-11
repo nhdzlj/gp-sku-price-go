@@ -37,6 +37,11 @@ interface PoolCountry {
   totalCount: number
 }
 
+function isRegionUnavailable(row: any): boolean {
+  if (!row || row.purchasable) return false
+  return row.source === 'region_unavailable' || /未在此国家|未上架/.test(String(row.error || ''))
+}
+
 function formatErrorText(raw: any): string {
   const s = String(raw || '').trim()
   if (!s) return '查询失败'
@@ -1031,10 +1036,12 @@ export function QueryPage() {
                                 </div>
                               ) : cell ? (
                                 <span
-                                  className="cursor-help text-red-600"
-                                  title={cell.error ? formatErrorText(cell.error) : '不可购'}
+                                  className={`cursor-help font-semibold ${
+                                    isRegionUnavailable(cell) ? 'text-amber-600' : 'text-red-600'
+                                  }`}
+                                  title={cell.error ? formatErrorText(cell.error) : '未上架'}
                                 >
-                                  {cell.error ? '不可购' : '未上架'}
+                                  {isRegionUnavailable(cell) ? '未上架' : cell.error ? '不可购' : '未上架'}
                                 </span>
                               ) : (
                                 <span className="text-slate-400">-</span>
@@ -1090,10 +1097,14 @@ export function QueryPage() {
                         <td className="px-3 py-2">
                           <span
                             className={`badge ${
-                              row.purchasable ? 'bg-emerald-100 text-emerald-700' : 'bg-red-100 text-red-700'
+                              row.purchasable
+                                ? 'bg-emerald-100 text-emerald-700'
+                                : isRegionUnavailable(row)
+                                  ? 'bg-amber-100 text-amber-700'
+                                  : 'bg-red-100 text-red-700'
                             }`}
                           >
-                            {row.purchasable ? '是' : '否'}
+                            {row.purchasable ? '是' : isRegionUnavailable(row) ? '未上架' : '否'}
                           </span>
                         </td>
                         <td className="px-3 py-2 text-slate-600">

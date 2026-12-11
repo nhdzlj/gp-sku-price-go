@@ -109,6 +109,26 @@ func (q *QueryService) ExecuteForUser(
 	for _, pkg := range targetPkgs {
 		for _, cc := range countries {
 			upperCC := strings.ToUpper(strings.TrimSpace(cc))
+			if forceRefresh {
+				q.cache.Delete(ctx, q.availCacheKey(pkg, upperCC))
+			}
+			if !q.isCountryAvailable(ctx, pkg, upperCC) {
+				errMsg := "该应用未在此国家/地区 Google Play 上架"
+				for _, sku := range skuIDs {
+					e := errMsg
+					results = append(results, model.SkuPriceResult{
+						PackageName:        pkg,
+						SkuID:              sku,
+						ProductType:        ptype,
+						CountryCode:        upperCC,
+						Purchasable:        false,
+						SubscriptionPhases: []model.SubscriptionPhase{},
+						Source:             "region_unavailable",
+						Error:              &e,
+					})
+				}
+				continue
+			}
 			var miss []string
 			for _, sku := range skuIDs {
 				if !forceRefresh {
@@ -201,7 +221,48 @@ func (q *QueryService) ExecuteForUser(
 	}
 }
 
+func (q *QueryService) availCacheKey(pkg, cc string) string {
+	return fmt.Sprintf("gp:avail:%s:%s", strings.TrimSpace(pkg), fdfe.NormalizeGlCountry(cc))
+}
+
+func (q *QueryService) isCountryAvailable(ctx context.Context, pkg, cc string) bool {
+	if strings.TrimSpace(pkg) == "" {
+		return true
+	}
+	key := q.availCacheKey(pkg, cc)
+	if raw, ok := q.cache.Get(ctx, key); ok {
+		return raw != "0"
+	}
+	avail, definitive := fdfe.CheckAppCountryAvailability(pkg, cc, q.defaultProxy)
+	if definitive {
+		val := "1"
+		if !avail {
+			val = "0"
+		}
+		q.cache.Put(ctx, key, val, 6*time.Hour)
+	}
+	return avail
+}
+
 func (q *QueryService) fetchCountryLive(pkg string, skus []string, ptype, cc string) []model.SkuPriceResult {
+	if !q.isCountryAvailable(context.Background(), pkg, cc) {
+		errMsg := "该应用未在此国家/地区 Google Play 上架"
+		out := make([]model.SkuPriceResult, 0, len(skus))
+		for _, sku := range skus {
+			e := errMsg
+			out = append(out, model.SkuPriceResult{
+				PackageName:        pkg,
+				SkuID:              sku,
+				ProductType:        ptype,
+				CountryCode:        cc,
+				Purchasable:        false,
+				SubscriptionPhases: []model.SubscriptionPhase{},
+				Source:             "region_unavailable",
+				Error:              &e,
+			})
+		}
+		return out
+	}
 	candidates := q.pool.GetCandidates(cc)
 	if len(candidates) == 0 {
 		errMsg := fmt.Sprintf("号码池中暂无 [%s] 国家的可用 Google 账号（未配置或已禁用/熔断）", cc)

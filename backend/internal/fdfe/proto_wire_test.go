@@ -390,3 +390,31 @@ func TestAccountPoolHotReloadAndCountryCountsAfterDelete(t *testing.T) {
 		t.Fatalf("expected hot-reloaded CountryCounts to contain only JP=1, got %+v", counts)
 	}
 }
+
+func TestParseDS5CountryAvailabilityAndAliases(t *testing.T) {
+	if got := NormalizeGlCountry("DAZ"); got != "dz" {
+		t.Fatalf("expected DAZ -> dz, got %s", got)
+	}
+	if got := NormalizeGlCountry("BO"); got != "bo" {
+		t.Fatalf("expected BO -> bo, got %s", got)
+	}
+
+	makeDS5 := func(statusCode int) []byte {
+		arr := make([]any, 45)
+		arr[0] = []any{"Pokemon Sleep"}
+		arr[42] = []any{statusCode, 0, 0}
+		ds5 := []any{nil, []any{nil, nil, arr}}
+		b, _ := json.Marshal(ds5)
+		return []byte("<script>AF_initDataCallback({key: 'ds:5', hash: '1', data:" + string(b) + ", sideChannel: {}});</script>")
+	}
+
+	avail, def := ParseDS5CountryAvailable(makeDS5(3))
+	if avail || !def {
+		t.Fatalf("expected status 3 to be unavailable & definitive, got avail=%v def=%v", avail, def)
+	}
+
+	avail2, def2 := ParseDS5CountryAvailable(makeDS5(1))
+	if !avail2 || !def2 {
+		t.Fatalf("expected status 1 to be available & definitive, got avail=%v def=%v", avail2, def2)
+	}
+}
